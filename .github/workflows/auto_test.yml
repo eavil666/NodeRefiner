@@ -1,13 +1,17 @@
 name: 🌐 代理节点自动化抓取与测速
 
 on:
-  # 触发机制 1：定时任务（例如每 12 小时自动触发一次）
+  # 触发机制 1：定时任务（每 12 小时自动触发一次）
   schedule:
     - cron: '0 */12 * * *'
   # 触发机制 2：支持手动点击一键触发
   workflow_dispatch:
 
-# 赋予工作流清除历史运行记录、提交归档文件所需的最高权限
+# 同一分支/工作流排队执行，避免并发修改与推送 archived/ 产生冲突
+concurrency:
+  group: proxyflow-auto-test
+  cancel-in-progress: false
+
 permissions:
   actions: write
   contents: write
@@ -20,7 +24,7 @@ jobs:
       - name: 📥 检出代码仓库
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # 完整检出分支历史
+          fetch-depth: 1
 
       - name: 🐍 部署 Python 运行环境
         uses: actions/setup-python@v5
@@ -32,108 +36,132 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests pyyaml urllib3
 
+      - name: 💾 缓存增量去重库（可选）
+        uses: actions/cache@v4
+        with:
+          path: output/processed_proxies.json
+          key: proxyflow-dedup-${{ github.ref_name }}-${{ runner.os }}
+          restore-keys: |
+            proxyflow-dedup-${{ github.ref_name }}-
+
       - name: 🚀 步骤 1：执行全网订阅源抓取与去重清洗
         run: |
-          if [ -f "ProxyFlow-CI.py" ]; then
-            python ProxyFlow-CI.py
-          else
-            echo "❌ 错误: 找不到抓取主脚本 ProxyFlow-CI.py！"
+          if [ ! -f "ProxyFlow-CI-v2.py" ]; then
+            echo "❌ 错误: 找不到抓取主脚本 ProxyFlow-CI-v2.py！"
             exit 1
           fi
+          python ProxyFlow-CI-v2.py -i urls.txt -o output --workers 15 --timeout 20 --retries 2
 
-      - name: ⚙️ 下载并安装 Mihomo (Clash.Meta) 内核
+      - name: ⚙️ 下载并安装 Mihomo 内核
         run: |
-          # 自动调用 GitHub API 获取最新的正式发布版本
-          DOWNLOAD_URL=$(curl -s https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | \
-            jq -r '.assets[] | select(.name | test("mihomo-linux-amd64.*\\.gz$")) | .browser_download_url' | head -n 1)
-
-          echo "🌐 探测到最新内核下载链接: $DOWNLOAD_URL"
+          DOWNLOAD_URL=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | \
+            jq -r '.assets[] | select(.name | test("mihomo-linux-amd64.*\\.gz$")) | .browser_download_url' | head -n 1 || true)
 
           if [ -z "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_URL" = "null" ]; then
-            echo "⚠️ API 提取失败，启动官方 Latest 直链同步机制..."
             DOWNLOAD_URL="https://github.com/MetaCubeX/mihomo/releases/latest/download/mihomo-linux-amd64.gz"
           fi
 
-          curl -L -o mihomo.gz "$DOWNLOAD_URL"
-          FILE_TYPE=$(file -b mihomo.gz)
-          echo "📦 下载文件的实际类型为: $FILE_TYPE"
-
-          if [[ "$FILE_TYPE" == *"gzip compressed"* ]]; then
+          curl -fSL -o mihomo.gz "$DOWNLOAD_URL"
+          if gzip -t mihomo.gz 2>/dev/null; then
             gzip -d -c mihomo.gz > mihomo
           else
-            echo "⚠️ 检测到直接二进制流，正在直接转换..."
             mv mihomo.gz mihomo
           fi
-
           chmod +x mihomo
           ./mihomo -v
 
-      - name: ⚡ 步骤 3：拉起并发内核并下发初筛测速
+      - name: ⚡ 步骤 3：分批并发测速初筛
         run: |
-          if [ -f "speedtest_action.py" ]; then
-            python speedtest_action.py
-          else
-            echo "❌ 错误: 找不到测速脚本 speedtest_action.py！"
+          if [ ! -f "speedtest_action_v2.py" ]; then
+            echo "❌ 错误: 找不到测速脚本 speedtest_action_v2.py！"
             exit 1
           fi
 
-      - name: 📂 步骤 4：按照当天日期建立文件夹并归档数据
+          set +e
+          python speedtest_action_v2.py \
+            -i output/all_proxies.json \
+            -o output \
+            --mihomo-path ./mihomo \
+            --batch-size 300 \
+            --workers 60 \
+            --timeout-ms 2500
+          RC=$?
+          set -e
+
+          echo "测速脚本退出码: $RC"
+          if [ "$RC" -eq 2 ]; then
+            echo "❌ Mihomo 内核或所有测速批次均失败"
+            exit 1
+          elif [ "$RC" -eq 1 ] || [ "$RC" -eq 3 ]; then
+            echo "⚠️ 本次无可用测速节点（退出码 $RC），继续后续归档检查"
+          fi
+
+      - name: 📂 步骤 4：按北京时间归档数据
         run: |
-          # 1. 设置时区为东八区（北京时间），获取当前日期
-          TZ='Asia/Shanghai' CURRENT_DATE=$(date +%Y-%m-%d)
+          export TZ=Asia/Shanghai
+          CURRENT_DATE=$(date +%Y-%m-%d)
           ARCHIVE_DIR="archived/${CURRENT_DATE}"
-          
-          echo "🕒 当前北京时间日期: ${CURRENT_DATE}"
-          echo "📁 正在创建归档目标目录: ${ARCHIVE_DIR}"
           mkdir -p "${ARCHIVE_DIR}"
-          
-          # 2. 健壮性文件备份：如果生成了测速结果，则强行拷贝到归档目录中
-          if [ -f "output/valid_links.txt" ]; then
-            cp "output/valid_links.txt" "${ARCHIVE_DIR}/valid_links.txt"
-            echo "✅ 成功归档 valid_links.txt 到 ${ARCHIVE_DIR}/"
-          else
-            echo "⚠️ 警告: 未找到有效的 valid_links.txt 结果文件，跳过该项归档。"
+
+          for f in valid_links.txt valid_proxies.json all_proxies.json; do
+            if [ -f "output/${f}" ]; then
+              cp "output/${f}" "${ARCHIVE_DIR}/${f}"
+              echo "✅ 已归档 output/${f} -> ${ARCHIVE_DIR}/${f}"
+            else
+              echo "⚠️ 未找到 output/${f}，跳过"
+            fi
+          done
+
+      - name: 🧽 步骤 4.5：按保留天数清理 archived/ 旧目录
+        env:
+          RETENTION_DAYS: '14' # 保留最近 14 天（含当天），可按需修改
+        run: |
+          export TZ=Asia/Shanghai
+          if [ ! -d "archived" ]; then
+            echo "archived/ 目录不存在，跳过清理。"
+            exit 0
           fi
-          
-          if [ -f "output/all_proxies.json" ]; then
-            cp "output/all_proxies.json" "${ARCHIVE_DIR}/all_proxies.json"
-            echo "✅ 成功归档全局纯净去重库 all_proxies.json 到 ${ARCHIVE_DIR}/"
-          fi
+
+          CUTOFF_DATE=$(date -d "${RETENTION_DAYS} days ago" +%Y-%m-%d)
+          echo "🗑️ 清理早于 ${CUTOFF_DATE}（保留最近 ${RETENTION_DAYS} 天）的历史归档..."
+
+          DELETED=0
+          for dir in archived/*/; do
+            [ -d "$dir" ] || continue
+            NAME=$(basename "$dir")
+
+            if [[ "$NAME" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              if [[ "$NAME" < "$CUTOFF_DATE" ]]; then
+                echo "删除过期目录: archived/${NAME}"
+                git rm -r --ignore-unmatch "archived/${NAME}" || rm -rf "archived/${NAME}"
+                DELETED=$((DELETED + 1))
+              fi
+            fi
+          done
+          echo "✅ 清理完成，共移除 ${DELETED} 个过期归档目录。"
 
       - name: ⬆️ 步骤 5：同步并推送到 GitHub 仓库
         run: |
+          export TZ=Asia/Shanghai
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          
-          git add output/valid_links.txt archived/
-          
-          # 只有当文件发生实质性改动时才提交，防止 Actions 报空提交错误
+
+          git add -A output/valid_links.txt output/valid_proxies.json archived/
+
           if git diff --staged --quiet; then
-            echo "✨ 节点无任何变动，无需提交代码。"
+            echo "✨ 节点与归档均无变动，无需提交。"
           else
-            git commit -m "🌐 自动化初筛报告: $(date -d 'today' +'%Y-%m-%d %H:%M:%S') (自动按日期归档)"
+            git commit -m "🌐 自动化初筛报告: $(date +'%Y-%m-%d %H:%M:%S') CST"
+            git pull --rebase --autostash origin main
             git push origin main
           fi
 
-      - name: 🧹 步骤 6：利用 GitHub CLI 清理历史 Workflow Runs（仅保留最新一条）
+      - name: 🧹 步骤 6：清理历史 Workflow Runs（保留最新一条）
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "🔍 正在扫描本工作流的历史运行记录..."
-          
-          # 获取当前正在运行的 Workflow Run ID，防止误伤自己
           CURRENT_RUN_ID="${{ github.run_id }}"
-          
-          # 使用 GitHub 官方原生 CLI 获取除了当前这条外，所有历史运行的 ID 列表（最多扫描前 100 条历史）
-          RUN_IDS=$(gh run list --workflow "${{ github.workflow }}" --limit 100 --json databaseId -q ".[].databaseId" | grep -v "$CURRENT_RUN_ID")
-          
-          if [ -z "$RUN_IDS" ]; then
-            echo "🎉 仓库非常纯净，没有发现需要清理的历史运行记录。"
-          else
-            echo "发现历史冗余运行记录，开始执行毁灭性熔断清理..."
-            for RUN_ID in $RUN_IDS; do
-              echo "🗑️ 正在抹除历史 Workflow Run ID: ${RUN_ID}"
-              gh run delete "$RUN_ID" || true
-            done
-            echo "✅ 历史清理完毕！Actions 页面已实现『仅保留最新一条』记录。"
-          fi
+          RUN_IDS=$(gh run list --workflow "${{ github.workflow }}" --limit 100 --json databaseId -q ".[].databaseId" | grep -v "^${CURRENT_RUN_ID}$" || true)
+          for RUN_ID in $RUN_IDS; do
+            gh run delete "$RUN_ID" || true
+          done
